@@ -222,6 +222,14 @@ def _offload_candidates(block, role=None):
     return out
 
 
+def _pd_transfer_candidates(block):
+    """A sweep's `pd_transfer:` block as candidate keys: one `pd_connector` per listed connector,
+    [{}] when absent (disaggregated sweeps only; a colocated one is refused at validate)."""
+    if not block:
+        return [{}]
+    return [{"pd_connector": c} for c in dict.fromkeys(block["connector"])]
+
+
 def expand_sweep(sweep, gpus):
     """(kept, dropped) candidate configs for one sweep.
 
@@ -241,6 +249,7 @@ def expand_sweep(sweep, gpus):
         dc_eng = ((sweep.get("decode") or {}).get("engine")) or {}
         pf_off = _offload_candidates((sweep.get("prefill") or {}).get("offload"), "prefill")
         dc_off = _offload_candidates((sweep.get("decode") or {}).get("offload"), "decode")
+        pd_combos = _pd_transfer_candidates(sweep.get("pd_transfer"))
         for pf in grid(pf_par):
             for dc in grid(dc_par):
                 for pi in sweep.get("prefill-instances") or [1]:
@@ -259,12 +268,13 @@ def expand_sweep(sweep, gpus):
                             cfg.update(dco)
                             for eng in engine_combos:
                                 for router in router_variants:
-                                    for sim in sim_combos:
-                                        cand = {**cfg, **eng, **router, **sim}
-                                        if total == gpus:
-                                            kept.append(cand)
-                                        else:
-                                            dropped.append((cand, total))
+                                    for pd_t in pd_combos:
+                                        for sim in sim_combos:
+                                            cand = {**cfg, **eng, **router, **pd_t, **sim}
+                                            if total == gpus:
+                                                kept.append(cand)
+                                            else:
+                                                dropped.append((cand, total))
     else:
         for par in grid(sweep.get("parallel") or {}):
             for ni in sweep.get("num-instances") or [1]:
@@ -295,24 +305,34 @@ def _is_disaggregated(sweep):
 def _router_variants(router):
     """Every router configuration a sweep asks for, as candidate fragments.
 
-    With no overrides this is one fragment per listed base file. With overrides it is one per
-    (base x override combination), and the generated file is written later by
-    materialize_router -- so the expansion stays a pure function and nothing touches the disk
-    until a run is actually about to happen.
-    """
-    bases = router.get("endpoint_picker_config") or []
-    if not bases:
-        if not (router.get("schedulingProfiles") or router.get("plugins")):
-            return [{}]                      # the llm-d default, which is a real arm
-        return [{}]
-    overrides = _override_combos(router)
+    With no overrides this is one fragment per listed base file (plus, with none at all, the
+    llm-d default -- a real arm). With overrides it is one per (base x override combination), and
+    the generated file is written later by materialize_router -- so the expansion stays a pure
+    function and nothing touches the disk until a run is actually about to happen. `epp_flags`
+    and `manifests` are independent candidate axes (one complete set per entry, swept, never
+    merged), cross-multiplied in regardless of whether a base file is named -- epp_flags in
+    particular is often the ONLY router key a sweep states (it is what admits a StabilityAlpha
+    plugin like utilization-filter)."""
+    bases = router.get("endpoint_picker_config") or [None]
+    flag_sets = router.get("epp_flags") or [None]
+    manifest_sets = router.get("manifests") or [None]
     out = []
     for base in bases:
+        overrides = _override_combos(router) if base is not None else [{}]
         for ov in overrides:
-            frag = {"router_config": base}
-            if ov:
-                frag["router_overrides"] = ov
-            out.append(frag)
+            frag = {}
+            if base is not None:
+                frag["router_config"] = base
+                if ov:
+                    frag["router_overrides"] = ov
+            for flags in flag_sets:
+                for manifests in manifest_sets:
+                    f = dict(frag)
+                    if flags is not None:
+                        f["epp_flags"] = flags
+                    if manifests is not None:
+                        f["manifests"] = manifests
+                    out.append(f)
     return out
 
 
@@ -342,6 +362,27 @@ def materialize_router(cand, routing_dir, out_dir, router=None, spec_dir=None):
     """
     cand = dict(cand)
     overrides = cand.pop("router_overrides", None)
+    # manifests are plain files beside the spec (like router_config), passed through unedited: resolved
+    # to an absolute path here, the one choke point before run_blis.py renders it, so a candidate's
+    # relative name does not depend on the run's current directory. A plain file name only --
+    # an absolute path or one escaping spec_dir is refused, matching endpoint_picker_config
+    # (validate_experiment.py refuses both before a run gets here too).
+    manifests = cand.get("manifests")
+    if manifests:
+        if not spec_dir:
+            raise router_configs.RouterConfigsError(
+                "manifests: the spec's directory is not known")
+        top = os.path.realpath(spec_dir)
+        resolved_manifests = []
+        for m in manifests:
+            if os.path.isabs(m):
+                raise router_configs.RouterConfigsError(f"manifests: {m!r} must be a plain file name")
+            path = os.path.realpath(os.path.join(top, m))
+            if not path.startswith(top + os.sep):
+                raise router_configs.RouterConfigsError(
+                    f"manifests: {m!r} is outside the spec's directory")
+            resolved_manifests.append(path)
+        cand["manifests"] = resolved_manifests
     rel = cand.get("router_config")
     if not rel:
         return cand, ""
@@ -446,7 +487,7 @@ def label_of(cand):
 VARIANT_KEYS = ("num_speculative_tokens", "speculative_method", "speculative_draft_model",
                 # the drafter's other native fields (dict-valued; described by _nested_phrase)
                 "speculative",
-                "router_config",
+                "router_config", "epp_flags", "manifests", "pd_connector",
                 # simulator switches
                 "pd_transfer_contention",
                 # batching / admission
@@ -1274,6 +1315,8 @@ def _jsonable(cfg):
     for k, v in cfg.items():
         if k == "router_config" and isinstance(v, str):
             out[k] = os.path.relpath(v, ROOT) if os.path.isabs(v) else v
+        elif k == "manifests" and isinstance(v, list):
+            out[k] = [os.path.relpath(m, ROOT) if os.path.isabs(m) else m for m in v]
         else:
             out[k] = v
     if out.get("prefill_instances") is not None and "tp" not in out:

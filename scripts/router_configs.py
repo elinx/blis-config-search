@@ -54,14 +54,16 @@ GUARD_PARAMETERS = {
     "utilization-detector": ("queueDepthThreshold", "kvCacheUtilThreshold"),
     "prefix-cache-affinity-filter": ("peakPrefillThroughput",),
 }
-# What the router BLIS embeds cannot take in a file beside the spec: stripped with a note (the part
-# acts only outside a simulation), or refused by name until the open issue is fixed.
+# What the router BLIS embeds cannot take in a file beside the spec: stripped with a note (the
+# part acts only outside a simulation).
 STRIPPED_PLUGINS = {
     "kv-events-source": "it reads a real engine's KV events, and BLIS feeds the router KV events itself",
     "disaggregatedset-rollout-screener": "it acts only during a rollout, and the simulated pods carry "
                                          "no DisaggregatedSet labels",
 }
-REFUSED_PLUGINS = {"utilization-filter": "blis-config-search#210"}
+# A plugin type refused by name regardless of the pin, until its own issue is fixed. Empty: BLIS
+# hosts every plugin a file beside the spec might declare, from the pinned v0.19.1 on.
+REFUSED_PLUGINS = {}
 REFUSED_PARAMETERS = {("inflight-load-producer", "prefillCompletionFromKVEvents"):
                       "inference-sim/inference-sim#2206"}
 
@@ -329,8 +331,7 @@ def prepare_spec_file(doc):
     for p in plugins:
         label = f"plugin {p.get('name') or p.get('type')!r} (type {p.get('type')})"
         if p.get("type") in REFUSED_PLUGINS:
-            raise RouterConfigsError(f"{label}: the router BLIS embeds refuses it as not audited for "
-                                     f"the hosting runtime ({REFUSED_PLUGINS[p['type']]}); remove it")
+            raise RouterConfigsError(f"{label}: {REFUSED_PLUGINS[p['type']]}; remove it")
         for (type_, param), issue in REFUSED_PARAMETERS.items():
             if p.get("type") == type_ and param in (p.get("parameters") or {}):
                 raise RouterConfigsError(f"{label}: parameters.{param} is not a parameter of the router "

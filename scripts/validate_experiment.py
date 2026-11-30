@@ -399,6 +399,103 @@ def spec_router_file(path):
     return router_configs.prepare_spec_file(doc)
 
 
+def _flag_names(fs):
+    """The --name of each well-formed flag in a candidate's epp_flags set (before "="), lower
+    than the dashes; a malformed entry (reported by _epp_flags_errors) contributes none."""
+    out = set()
+    for f in fs if _is_list(fs) else []:
+        if not isinstance(f, str):
+            continue
+        name_part = f.partition("=")[0]
+        if f.startswith("-") and not name_part.startswith("---") and " " not in name_part:
+            out.add(name_part.lstrip("-"))
+    return out
+
+
+# The exact spellings Go's strconv.ParseBool recognizes as true -- NOT case-folded: ParseBool
+# itself is not case-insensitive ("tRue" is a parse error at the router, not true), so comparing
+# against a .lower()'d set would accept casings Go rejects (jgchn's review on 7bd4d5b). Any
+# value outside this set, including an unrecognized one, is not reliably ON, so _flag_enabled
+# refuses it rather than guess.
+_GO_BOOL_TRUE = frozenset({"1", "t", "T", "TRUE", "true", "True"})
+
+
+def _flag_enabled(fs, name):
+    """Whether boolean flag --name is ON in a candidate's flag set: present bare, or with a
+    value Go's ParseBool reads as true. Matching _flag_names alone would accept --name=false
+    (or =0, =f) as satisfying the flag, which it explicitly does not. Go's flag package keeps
+    the LAST occurrence of a repeated flag, so this does too (jgchn's review on 7bd4d5b: an
+    earlier version returned on the first match)."""
+    value, bare, found = None, False, False
+    for f in fs if _is_list(fs) else []:
+        if not isinstance(f, str) or not f.startswith("-"):
+            continue
+        n, has_value, v = f.partition("=")
+        if not n.startswith("---") and " " not in n and n.lstrip("-") == name:
+            found, bare, value = True, not has_value, v
+    if not found:
+        return False
+    return bare or value in _GO_BOOL_TRUE
+    return False
+
+
+def _epp_flags_errors(router, where):
+    """Errors in `router.epp_flags`: candidate complete flag sets (swept, not merged), each a
+    list of llm-d-router CLI flags. Mirrors blis-substrate's deployment validator: every flag is
+    one `--name` or `--name=value` token (no embedded space, which a single-string flag can
+    never carry to the router's own CLI parser either), and one naming the configuration
+    (--config-file/--config-text) conflicts with endpoint_picker_config, which already does. A
+    non-empty set replaces BLIS's own default flags outright (llmd.DefaultEPPFlags applies only
+    when a deployment supplies none), so it must restate a pod selector (--pool-name or
+    --endpoint-selector) and --endpoint-target-ports, or the router selects no endpoint."""
+    flag_sets = router.get("epp_flags")
+    if flag_sets is None:
+        return []
+    if not _is_list(flag_sets) or not flag_sets:
+        return [f"{where}.epp_flags: must be a non-empty list of flag sets"]
+    has_epc = bool(router.get("endpoint_picker_config"))
+    errs = []
+    for i, fs in enumerate(flag_sets):
+        if not _is_list(fs) or not fs:
+            errs.append(f"{where}.epp_flags[{i}]: must be a non-empty list of flags")
+            continue
+        for flag in fs:
+            name_part = flag.partition("=")[0] if isinstance(flag, str) else flag
+            if (not isinstance(flag, str) or not flag.startswith("-") or " " in name_part
+                    or name_part.startswith("---")):
+                errs.append(f"{where}.epp_flags[{i}]: {flag!r} is not a flag; give each flag as "
+                            f"--name=value")
+                continue
+            if has_epc and name_part.lstrip("-") in ("config-file", "config-text"):
+                errs.append(f"{where}.epp_flags[{i}]: {flag!r} also names the configuration, "
+                            f"which endpoint_picker_config already does; name it once")
+        names = _flag_names(fs)
+        if not names & {"pool-name", "endpoint-selector"}:
+            errs.append(f"{where}.epp_flags[{i}]: states no --pool-name or --endpoint-selector; "
+                        f"a non-empty epp_flags replaces BLIS's default selector, so it must "
+                        f"restate one")
+        if "endpoint-target-ports" not in names:
+            errs.append(f"{where}.epp_flags[{i}]: states no --endpoint-target-ports; a "
+                        f"non-empty epp_flags replaces BLIS's default, so it must restate one")
+    return errs
+
+
+def _manifests_shape_errors(router, where):
+    """Structural errors in `router.manifests`: candidate complete manifest-file sets (swept,
+    not merged). File existence and parseability are checked in _check_router, where the spec's
+    directory is known."""
+    sets = router.get("manifests")
+    if sets is None:
+        return []
+    if not _is_list(sets) or not sets:
+        return [f"{where}.manifests: must be a non-empty list of file-name sets"]
+    errs = []
+    for i, fs in enumerate(sets):
+        if not _is_list(fs) or not fs or any(not isinstance(f, str) or not f for f in fs):
+            errs.append(f"{where}.manifests[{i}]: must be a non-empty list of file names")
+    return errs
+
+
 def _check_router(router, where, errs, routing_dir=ROUTING_DIR, router_cfg=None, spec_dir=None):
     """Router files must exist, and every override combination must apply to its base file.
 
@@ -409,6 +506,14 @@ def _check_router(router, where, errs, routing_dir=ROUTING_DIR, router_cfg=None,
     will, so a knob the index does not list (or a decider the file cannot take) is rejected before
     any run.
     """
+    sched_block = router.get("schedulingProfiles")
+    if sched_block is not None and not isinstance(sched_block, dict):
+        errs.append(f"{where}.schedulingProfiles: must be a mapping")
+        sched_block = {}
+    plugins_block = router.get("plugins")
+    if plugins_block is not None and not isinstance(plugins_block, dict):
+        errs.append(f"{where}.plugins: must be a mapping")
+        plugins_block = {}
     resolved, beside = {}, {}
     for rel in (router.get("endpoint_picker_config") or []):
         if not isinstance(rel, str):
@@ -427,11 +532,64 @@ def _check_router(router, where, errs, routing_dir=ROUTING_DIR, router_cfg=None,
             except (OSError, yaml.YAMLError, router_configs.RouterConfigsError) as e:
                 del resolved[rel]
                 errs.append(f"{where}.endpoint_picker_config: {rel}: {e}")
-    for profile, refs in (router.get("schedulingProfiles") or {}).items():
-        for ref, fields in (refs or {}).items():
+    manifest_sets = router.get("manifests") or []
+    if manifest_sets and not spec_dir:
+        errs.append(f"{where}.manifests: the spec's directory is not known")
+    else:
+        top = os.path.realpath(spec_dir) if spec_dir else None
+        for fs in manifest_sets:
+            for name in (fs if _is_list(fs) else []):
+                if not isinstance(name, str):
+                    continue
+                # A plain file name beside the spec, the same containment router_configs.resolve
+                # enforces for a "./" router file: an absolute path is refused outright, not
+                # kept as-is, matching endpoint_picker_config's own rule (qa-review G7).
+                if os.path.isabs(name):
+                    errs.append(f"{where}.manifests: {name!r} must be a plain file name")
+                    continue
+                path = os.path.realpath(os.path.join(top, name))
+                if not path.startswith(top + os.sep):
+                    errs.append(f"{where}.manifests: {name!r} is outside the spec's directory")
+                    continue
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        docs = list(yaml.safe_load_all(f))
+                except OSError:
+                    errs.append(f"{where}.manifests: no such file {name} beside the spec ({spec_dir})")
+                    continue
+                except yaml.YAMLError as e:
+                    errs.append(f"{where}.manifests: {name}: {e}")
+                    continue
+                if any(d is not None and not isinstance(d, dict) for d in docs):
+                    errs.append(f"{where}.manifests: {name}: every document must be a mapping "
+                               f"(a Kubernetes manifest); BLIS's router refuses any other document")
+    # "utilization-filter" by type is checked by name too: an override tree can introduce a
+    # plugin the base file lacks (router_configs.apply_overrides), so a base file silent on it
+    # does not clear a spec that names it as a key of router.plugins.
+    uses_utilization_filter = "utilization-filter" in (plugins_block or {})
+    for rel, (_src, path, _knobs) in resolved.items():
+        if rel in beside:
+            plugins = beside[rel].get("plugins") or []
+        else:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    plugins = (yaml.safe_load(f) or {}).get("plugins") or []
+            except (OSError, yaml.YAMLError):
+                continue   # already erred above when resolving/reading this file
+        if any(p.get("type") == "utilization-filter" for p in plugins):
+            uses_utilization_filter = True
+    if uses_utilization_filter:
+        flag_sets = router.get("epp_flags") or []
+        if not flag_sets or not all(_flag_enabled(fs, "allow-experimental-plugins")
+                                    for fs in flag_sets):
+            errs.append(f"{where}: a plugin of type 'utilization-filter' is StabilityAlpha in "
+                        f"the router fork; every router.epp_flags candidate must include "
+                        f"--allow-experimental-plugins")
+    for profile, refs in (sched_block or {}).items():
+        for ref, fields in (refs if isinstance(refs, dict) else {}).items():
             _check_value_lists(fields, f"{where}.schedulingProfiles.{profile}.{ref}", errs)
     indexed = any(src == "router" for src, _p, _k in resolved.values())
-    for plugin, block in (router.get("plugins") or {}).items():
+    for plugin, block in (plugins_block or {}).items():
         known = ROUTER_PLUGIN_PARAMS.get(plugin)
         for section, fields in (block or {}).items():
             if section != "parameters":
@@ -445,7 +603,7 @@ def _check_router(router, where, errs, routing_dir=ROUTING_DIR, router_cfg=None,
                     errs.append(f"{where}.plugins.{plugin}.parameters.{field}: not a documented "
                                 f"parameter of {plugin} (RFC #21 lists: "
                                 f"{', '.join(sorted(known))})")
-    if len(resolved) == 1 and (router.get("schedulingProfiles") or router.get("plugins")):
+    if len(resolved) == 1 and (sched_block or plugins_block):
         rel, (_src, path, knobs) = next(iter(resolved.items()))
         try:
             if rel in beside:
@@ -951,6 +1109,28 @@ def offload_errors(sw, where, pool_offload=False, catalog=None):
     return errs
 
 
+def pd_transfer_errors(sw, where):
+    """Errors in a sweep's `pd_transfer:` block: the disaggregated handoff connector.
+
+    Disaggregated-only: a colocated sweep is refused here rather than silently dropping the
+    block (expand_sweep's colocated path has no code that would ever read it)."""
+    block = sw.get("pd_transfer")
+    if block is None:
+        return []
+    if _sweep_is_colocated(sw):
+        return [f"{where}.pd_transfer: needs a disaggregated sweep (prefill/decode pools); BLIS "
+               f"refuses a colocated pool with no counterpart to hand off to"]
+    conn = block.get("connector")
+    if not _is_list(conn) or not conn:
+        return [f"{where}.pd_transfer.connector: must be a non-empty list of connector names"]
+    import run_blis
+    bad = sorted(set(conn) - set(run_blis.NIXL_CONNECTORS))
+    if bad:
+        return [f"{where}.pd_transfer.connector: {bad} -- BLIS models NIXL's handoff only "
+               f"({', '.join(run_blis.NIXL_CONNECTORS)})"]
+    return []
+
+
 def _offload_tiers_errors(vals, where, devices):
     """Errors in a sweep's `offload.tiers`: a fixed list (not swept) of {tier: <device>, bytes}
     hierarchy entries below the primary CPU tier. Each device is a catalog storage class other
@@ -1381,8 +1561,9 @@ def validate(spec, blis, routing_dir=ROUTING_DIR, catalog=None, fields=None, rou
 
         known_sw = {"name", "narrative", "num-instances", "parallel", "engine", "router",
                     "prefill-instances", "decode-instances", "prefill", "decode", "simulator",
-                    "offload"}
+                    "offload", "pd_transfer"}
         errs.extend(offload_errors(sw, where, pool_offload, catalog))
+        errs.extend(pd_transfer_errors(sw, where))
         for key in sw:
             if key not in known_sw:
                 errs.append(f"{where}.{key}: unknown sweep key "
@@ -1451,11 +1632,15 @@ def validate(spec, blis, routing_dir=ROUTING_DIR, catalog=None, fields=None, rou
                                     f"choosing a complete policy variant: list that policy's file in "
                                     f"endpoint_picker_config (for the prefix-based decider, the router's "
                                     f"pd-prefix-based.yaml)")
-                    elif key not in ("endpoint_picker_config", "schedulingProfiles", "plugins"):
+                    elif key not in ("endpoint_picker_config", "schedulingProfiles", "plugins",
+                                     "epp_flags", "manifests"):
                         errs.append(f"{where}.router.{key}: unknown router key (allowed: "
-                                    f"endpoint_picker_config, schedulingProfiles, plugins)")
+                                    f"endpoint_picker_config, schedulingProfiles, plugins, "
+                                    f"epp_flags, manifests)")
                 if not _is_list(router.get("endpoint_picker_config", [])):
                     errs.append(f"{where}.router.endpoint_picker_config: must be a list of files")
+                errs.extend(_epp_flags_errors(router, f"{where}.router"))
+                errs.extend(_manifests_shape_errors(router, f"{where}.router"))
                 # An override tree edits fields of a BASE file, so there must be exactly one base
                 # to edit -- against several, "the same override" would mean different things.
                 bases = router.get("endpoint_picker_config") or []

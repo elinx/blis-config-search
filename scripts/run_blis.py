@@ -64,10 +64,11 @@ CLI_FLAGS = {"num_instances": "--num-instances", "concurrency": "--concurrency"}
 # Simulator options that are bare switches (`--pd-transfer-contention`): passed when true, left off
 # when false, because the flag takes no value. A sweep states them under `simulator:`.
 CLI_SWITCHES = {"pd_transfer_contention": "--pd-transfer-contention"}
-# The llm-d EndpointPickerConfig this deployment routes with, as a path. Named by the scenario's
-# DEPLOYMENT-level `router:` block (blis-schemas spec/deployment/deployment.go, pinned in
-# pins.env) -- see ROUTING_MOVED below for why this replaced the former --routing-policy flag.
-SCENARIO_ROUTER = ("router_config",)
+# The DEPLOYMENT-level `router:` block's three fields (blis-schemas spec/deployment/deployment.go,
+# pinned in pins.env): router_config is the EndpointPickerConfig this deployment routes with, as a
+# path; epp_flags and manifests are each one candidate's resolved list. See ROUTING_MOVED below
+# for why router_config replaced the former --routing-policy flag.
+SCENARIO_ROUTER = ("router_config", "epp_flags", "manifests")
 PARALLEL_DEFAULTS = {"tp": 1, "pp": 1, "dp": 1, "enable_expert_parallel": False}
 
 
@@ -1438,6 +1439,29 @@ def _render_offload(off, indent):
     return "\n".join(lines)
 
 
+def _render_router(router):
+    """The `router:` deployment block (a sibling of `pools:`): `endpoint_picker_config` (a file
+    beside it, by absolute path), `epp_flags` and `manifests` (one candidate's resolved list
+    each, as a YAML list); "" when none are set, so an unrouted deployment omits the block
+    entirely, as before."""
+    router = router or {}
+    rc = router.get("router_config")
+    flags = router.get("epp_flags")
+    manifests = router.get("manifests")
+    if not (rc or flags or manifests):
+        return ""
+    lines = []
+    if rc:
+        lines.append(f"  endpoint_picker_config: {json.dumps(os.path.abspath(rc))}")
+    if flags:
+        lines.append("  epp_flags:")
+        lines += [f"  - {json.dumps(f)}" for f in flags]
+    if manifests:
+        lines.append("  manifests:")
+        lines += [f"  - {json.dumps(os.path.abspath(m))}" for m in manifests]
+    return "\nrouter:\n" + "\n".join(lines)
+
+
 def _pin_lines(obj, indent):
     """Minimal block-style YAML for a JSON-like scenario pin value (acceptance/routing): a mapping,
     a mapping nested one deep (`value`), and a list of scalars (`per_position_rates`)."""
@@ -1498,10 +1522,7 @@ def _pd_scenario_yaml(model, hardware, pd, name, block, fabric, router,
             f"    nodes: {nodes}\n"
             f"    parallel:\n{block(spec['parallel'], 6)}\n"
             f"    engine:\n{block(spec['engine'], 6)}")
-    rc = (router or {}).get("router_config")
-    router_block = ""
-    if rc:
-        router_block = f"\nrouter:\n  endpoint_picker_config: {json.dumps(os.path.abspath(rc))}"
+    router_block = _render_router(router)
     node_size_line = f"\n  gpus_per_node: {node_size}" if states_node_size else ""
     return f"""kind: Scenario
 name: {name}
@@ -1621,10 +1642,7 @@ def scenario_yaml(model, hardware, parallel, engine, name, num_instances=1,
     # `router:` is a DEPLOYMENT-level key (a sibling of `pools:`), not a pool key: blis-schemas
     # puts Router on Deployment. Absent means the router's built-in standalone configuration over
     # every pod, which is what every pre-v0.12.0 run effectively used.
-    rc = (router or {}).get("router_config")
-    router_block = ""
-    if rc:
-        router_block = f"\nrouter:\n  endpoint_picker_config: {json.dumps(os.path.abspath(rc))}"
+    router_block = _render_router(router)
     # A CPU KV tier below HBM (a sweep's `offload:`): the deployment's offload block, and the coefficient set
     # that prices the tier's transfers, which the simulator requires beside it.
     off = (parallel or {}).get("offload")
