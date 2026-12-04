@@ -985,9 +985,10 @@ class BlockSizeIsModelAndPartAware(unittest.TestCase):
 
 
 class WorkloadShapeIsPassedExplicitly(unittest.TestCase):
-    """`--workload <preset>` is IGNORED under --concurrency (cmd/root.go takes the concurrency
-    branch before the preset loader), so the preset's shape must reach BLIS as explicit flags or
-    every run is priced on the 512/512 defaults while claiming the preset."""
+    """`--workload <preset>` is never read under --concurrency (cmd/root.go takes the concurrency
+    branch before the preset loader; v0.22.0 refuses it under --concurrency), so the preset's
+    shape must reach BLIS as explicit flags or every run is priced on the 512/512 defaults while
+    claiming the preset."""
 
     SHAPE = ("prompt:\n  tokens: 10240\n  tokens_stdev: 1200\n  tokens_min: 500\n"
              "  tokens_max: 20480\noutput:\n  tokens: 1536\n  tokens_stdev: 300\n"
@@ -1024,6 +1025,7 @@ class WorkloadShapeIsPassedExplicitly(unittest.TestCase):
                                  None, {}, {"--prompt-tokens": 10240, "--output-tokens": 1536})
         self.assertIn("--prompt-tokens", cmd)
         self.assertEqual(cmd[cmd.index("--prompt-tokens") + 1], "10240")
+        self.assertNotIn("--workload", cmd)
 
 
     def test_a_yaml_result_document_parses_like_the_json_one(self):
