@@ -648,8 +648,7 @@ def apply_slo_scope(rec, scope, limits):
         rec["slo_scope"] = scope
         rec["feasibility_aggregate"] = {"scope": "cluster", "metrics": slo.figures(limits)}
     elif rec.pop("slo_scope", None) == "cluster":
-        rec["feasibility_aggregate"] = {**run_blis.FEASIBILITY_AGGREGATE,
-                                        "metrics": slo.figures(limits)}
+        rec["feasibility_aggregate"] = dict(run_blis.FEASIBILITY_AGGREGATE)
 
 
 def servable(rec, slo_ms, gpus=None):

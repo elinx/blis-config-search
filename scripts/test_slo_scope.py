@@ -65,6 +65,17 @@ class SloScope(unittest.TestCase):
         rec.pop("measured")
         self.assertIsNone(run_blis.per_user_rate(rec, "p90")[0])
 
+    def test_switching_back_restores_default_aggregate_metadata(self):
+        rec = self.record()
+        rec["feasibility_aggregate"] = copy.deepcopy(run_blis.FEASIBILITY_AGGREGATE)
+        original = copy.deepcopy(rec)
+        limits = {"itl_p99": 20.}
+        experiment.apply_slo_scope(rec, "cluster", limits)
+        saved = json.loads(json.dumps(rec))
+        experiment.apply_slo_scope(saved, "worst_instance", limits)
+        self.assertEqual(saved, original)
+        self.assertIsNot(saved["feasibility_aggregate"], run_blis.FEASIBILITY_AGGREGATE)
+
     def test_global_over_cap_and_incomplete_runs_still_fail(self):
         rec = self.record()
         experiment.apply_slo_scope(rec, "cluster", {})
@@ -157,6 +168,9 @@ class SloScope(unittest.TestCase):
                 restated = experiment.run_experiment(doc, fixtures.BLIS, "/c", "/r", out,
                                                      verbose=False, recorded=saved)
                 self.assertFalse(any(row["servable"] for s in restated["sweeps"] for row in s["rows"]))
+                reused = [json.loads(line) for line in (directory / "runs.jsonl").read_text().splitlines()]
+                self.assertTrue(all(r["feasibility_aggregate"]["metrics"] ==
+                                    slo.figures({"ttft_p90": 15000., "tpot_p90": 30.}) for r in reused))
             # Restate policy from saved raw metrics without a new simulator run.
             for r in runs:
                 experiment.apply_slo_scope(r, "worst_instance", {})

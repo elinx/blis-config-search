@@ -135,7 +135,8 @@ def _metric_any(run, key):
     """The WORST (max) value of `key` across the cluster aggregate AND every per-instance metric.
     A latency/count SLO can be met in the aggregate yet violated on one instance; taking the max over
     both (not just trusting the aggregate when present) is what keeps feasibility in parity with the
-    search, which drops a run if any instance breaches (QA G4). Returns (worst, missing_everywhere)."""
+    search, which drops a run if any instance breaches (QA G4).
+    Cluster-scoped latency gates read the pooled Result figure instead. Returns (value, missing)."""
     if run_blis.slo_scope(run) == "cluster" and key.endswith("_ms"):
         return run_blis.slo_metric_value(run, key, legacy=True)
     vals = []
